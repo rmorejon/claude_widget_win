@@ -96,6 +96,25 @@ def _model_display(model_id: str) -> str:
         return f"{m.group(1).title()} {ver}"
     return model_id
 
+
+def _project_display(encoded_folder: str) -> str:
+    """
+    Claude stores per-project JSONLs under a folder named after the cwd with
+    path separators flattened to '-'. That encoding is lossy (real folder
+    dashes collide with separators), so we lean on common parent-dir anchors
+    ("repos", "source", "projects", …) and return everything after the last
+    such anchor — that segment is almost always the project's real folder name.
+    """
+    parts = [p for p in encoded_folder.split("-") if p]
+    if not parts:
+        return encoded_folder
+    anchors = ("repos", "repositories", "source", "src", "projects",
+               "code", "workspace", "documents", "dev", "git")
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].lower() in anchors and i + 1 < len(parts):
+            return "-".join(parts[i + 1:])
+    return parts[-1]
+
 REFRESH_STATS_MS  = 15_000   # JSONL re-scan interval (also fired by file watcher)
 REFRESH_CLAUDE_MS = 180_000  # /usage + /context PTY interval
 
@@ -229,7 +248,10 @@ def fetch_token_stats() -> dict:
     inp = out = cw = cr = 0
     sessions_today: set = set()
     active_sessions: set = set()
-    by_model: dict[str, dict] = {}
+    by_model:   dict[str, dict] = {}
+    by_project: dict[str, dict] = {}
+    earliest_ts = None
+    latest_ts   = None
 
     for f in SESSIONS_DIR.glob("*.json"):
         try:
@@ -241,6 +263,9 @@ def fetch_token_stats() -> dict:
             pass
 
     for jsonl in PROJECTS_DIR.rglob("*.jsonl"):
+        # The .jsonl lives at projects/<encoded-project>/<session>.jsonl,
+        # so the parent folder name encodes the cwd.
+        proj_folder = jsonl.parent.name
         try:
             with open(jsonl, encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
@@ -261,6 +286,10 @@ def fetch_token_stats() -> dict:
                             continue
                     except Exception:
                         continue
+                    if earliest_ts is None or dt < earliest_ts:
+                        earliest_ts = dt
+                    if latest_ts is None or dt > latest_ts:
+                        latest_ts = dt
                     sessions_today.add(entry.get("sessionId", ""))
                     msg  = entry.get("message", {}) or {}
                     u    = msg.get("usage", {}) or {}
@@ -276,6 +305,18 @@ def fetch_token_stats() -> dict:
                     )
                     bm["inp"] += e_in; bm["out"] += e_ou
                     bm["cw"]  += e_cw; bm["cr"]  += e_cr
+
+                    bp = by_project.setdefault(
+                        proj_folder,
+                        {"inp": 0, "out": 0, "cw": 0, "cr": 0, "cost": 0.0},
+                    )
+                    bp["inp"] += e_in; bp["out"] += e_ou
+                    bp["cw"]  += e_cw; bp["cr"]  += e_cr
+                    pr = _price_for(mid)
+                    bp["cost"] += (
+                        e_in * pr["input"] + e_ou * pr["output"]
+                        + e_cw * pr["cache_write"] + e_cr * pr["cache_read"]
+                    ) / 1_000_000
         except Exception:
             pass
 
@@ -288,6 +329,9 @@ def fetch_token_stats() -> dict:
         ) / 1_000_000
         bm["display"] = _model_display(mid)
 
+    for pid, bp in by_project.items():
+        bp["display"] = _project_display(pid)
+
     cost = sum(bm["cost"] for bm in by_model.values()) if by_model else (
         inp * PRICE["input"] + out * PRICE["output"]
         + cw * PRICE["cache_write"] + cr * PRICE["cache_read"]
@@ -298,6 +342,9 @@ def fetch_token_stats() -> dict:
         sessions=len(sessions_today),
         active=len(sessions_today & active_sessions),
         by_model=by_model,
+        by_project=by_project,
+        earliest_ts=earliest_ts,
+        latest_ts=latest_ts,
     )
 
 
@@ -645,6 +692,8 @@ class ClaudeWidget(QWidget):
         self._cache_stats    = None
         self._stats_worker   = None
         self._claude_worker  = None
+        self._prev_session_pct = 0
+        self._prev_week_pct    = 0
         self.setMouseTracking(True)
         self.setMinimumSize(MIN_W, MIN_H)
 
@@ -776,15 +825,18 @@ class ClaudeWidget(QWidget):
         self._dot = _lbl("●", "dim", 8)
         hl.addWidget(self._dot)
 
-        self._btn_usage  = self._make_tab_btn("Usage",   active=True)
-        self._btn_ctx    = self._make_tab_btn("Context", active=False)
-        self._btn_models = self._make_tab_btn("Models",  active=False)
-        self._btn_usage.mousePressEvent  = lambda _: self._switch_tab(0)
-        self._btn_ctx.mousePressEvent    = lambda _: self._switch_tab(1)
-        self._btn_models.mousePressEvent = lambda _: self._switch_tab(2)
+        self._btn_usage    = self._make_tab_btn("Usage",    active=True)
+        self._btn_ctx      = self._make_tab_btn("Context",  active=False)
+        self._btn_models   = self._make_tab_btn("Models",   active=False)
+        self._btn_projects = self._make_tab_btn("Projects", active=False)
+        self._btn_usage.mousePressEvent    = lambda _: self._switch_tab(0)
+        self._btn_ctx.mousePressEvent      = lambda _: self._switch_tab(1)
+        self._btn_models.mousePressEvent   = lambda _: self._switch_tab(2)
+        self._btn_projects.mousePressEvent = lambda _: self._switch_tab(3)
         hl.addWidget(self._btn_usage)
         hl.addWidget(self._btn_ctx)
         hl.addWidget(self._btn_models)
+        hl.addWidget(self._btn_projects)
 
         x = _lbl("×", "dim", 14, bold=True)
         x.setContentsMargins(4, 0, 0, 0)
@@ -816,9 +868,10 @@ class ClaudeWidget(QWidget):
 
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background:transparent; border:none;")
-        self._stack.addWidget(self._build_usage_tab())    # index 0
-        self._stack.addWidget(self._build_context_tab())  # index 1
-        self._stack.addWidget(self._build_models_tab())   # index 2
+        self._stack.addWidget(self._build_usage_tab())     # index 0
+        self._stack.addWidget(self._build_context_tab())   # index 1
+        self._stack.addWidget(self._build_models_tab())    # index 2
+        self._stack.addWidget(self._build_projects_tab())  # index 3
         hl.addWidget(self._stack)
         return frame
 
@@ -846,6 +899,16 @@ class ClaudeWidget(QWidget):
             self._stat[key] = val
             rl.addWidget(val)
             vl.addWidget(row)
+
+        # Burn rate / projection row — sits between the totals and the bars.
+        burn = QFrame(); burn.setStyleSheet("background:transparent; border:none;")
+        bl = QHBoxLayout(burn); bl.setContentsMargins(0, 2, 0, 0)
+        bl.addWidget(_lbl("⏱", "teal", 8))
+        bl.addWidget(_lbl("Burn rate", "dim", 8))
+        bl.addStretch()
+        self._stat_burn = _lbl("—", "teal", 8, bold=True)
+        bl.addWidget(self._stat_burn)
+        vl.addWidget(burn)
 
         sep = QFrame()
         sep.setFixedHeight(1)
@@ -987,6 +1050,62 @@ class ClaudeWidget(QWidget):
 
         self._apply_scale()   # scale the freshly-created rows to current widget size
 
+    def _build_projects_tab(self) -> QWidget:
+        w  = QWidget()
+        vl = QVBoxLayout(w)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(2)
+
+        self._projects_layout = vl
+        self._projects_empty  = _lbl("No project usage today", "dim", 8)
+        vl.addWidget(self._projects_empty)
+        vl.addStretch()
+        return w
+
+    def _apply_projects(self, by_project: dict):
+        lay = self._projects_layout
+        while lay.count() > 2:
+            item = lay.takeAt(0)
+            if item is None:
+                break
+            wdg = item.widget()
+            if wdg is not None:
+                wdg.setParent(None)
+                wdg.deleteLater()
+
+        items = [(pid, bp) for pid, bp in by_project.items()
+                 if bp["inp"] + bp["out"] + bp["cw"] + bp["cr"] > 0]
+        items.sort(key=lambda kv: kv[1]["cost"], reverse=True)
+
+        self._projects_empty.setVisible(not items)
+
+        # Cap at 6 projects to avoid an unbounded list; show a "+N more" footer if more exist.
+        shown, extra = items[:6], items[6:]
+
+        for i, (_pid, bp) in enumerate(shown):
+            hdr_row = QFrame(); hdr_row.setStyleSheet("background:transparent; border:none;")
+            hr = QHBoxLayout(hdr_row); hr.setContentsMargins(0, 4 if i else 0, 0, 0)
+            name = _lbl(bp["display"], "accent", 8, bold=True)
+            name.setToolTip(bp["display"])  # full name on hover
+            hr.addWidget(name)
+            hr.addStretch()
+            hr.addWidget(_lbl(f"${bp['cost']:.4f}", "accent", 8, bold=True))
+            lay.insertWidget(lay.count() - 2, hdr_row)
+
+            sub_row = QFrame(); sub_row.setStyleSheet("background:transparent; border:none;")
+            sr = QHBoxLayout(sub_row); sr.setContentsMargins(0, 0, 0, 0)
+            sr.addWidget(_lbl(f"↑ {bp['inp']:,}",  "dim", 7))
+            sr.addWidget(_lbl(f"↓ {bp['out']:,}", "dim", 7))
+            sr.addStretch()
+            sr.addWidget(_lbl(f"≋ {bp['cr']:,}", "dim", 7))
+            lay.insertWidget(lay.count() - 2, sub_row)
+
+        if extra:
+            more = _lbl(f"+ {len(extra)} more projects", "dim", 7)
+            lay.insertWidget(lay.count() - 2, more)
+
+        self._apply_scale()
+
     def _build_footer(self) -> QFrame:
         foot = QFrame()
         foot.setFixedHeight(22)
@@ -1009,9 +1128,10 @@ class ClaudeWidget(QWidget):
 
     def _switch_tab(self, idx: int):
         self._stack.setCurrentIndex(idx)
-        self._style_tab(self._btn_usage,  idx == 0)
-        self._style_tab(self._btn_ctx,    idx == 1)
-        self._style_tab(self._btn_models, idx == 2)
+        self._style_tab(self._btn_usage,    idx == 0)
+        self._style_tab(self._btn_ctx,      idx == 1)
+        self._style_tab(self._btn_models,   idx == 2)
+        self._style_tab(self._btn_projects, idx == 3)
         # Show cached data immediately — no waiting
         if idx == 0 and self._cache_usage is not None:
             self._apply_usage(self._cache_usage)
@@ -1019,6 +1139,8 @@ class ClaudeWidget(QWidget):
             self._apply_context(self._cache_context)
         if idx == 2 and self._cache_stats is not None:
             self._apply_models(self._cache_stats.get("by_model", {}))
+        if idx == 3 and self._cache_stats is not None:
+            self._apply_projects(self._cache_stats.get("by_project", {}))
 
     # ── Drag & menu ───────────────────────────────────────────────────────────
 
@@ -1055,20 +1177,31 @@ class ClaudeWidget(QWidget):
 
     # ── System tray ───────────────────────────────────────────────────────────
 
-    def _init_tray(self):
+    def _make_tray_icon(self, pct: float | None) -> QIcon:
         px = QPixmap(22, 22)
         px.fill(Qt.GlobalColor.transparent)
         p = QPainter(px)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setBrush(QColor(C["accent"]))
-        p.setPen(Qt.PenStyle.NoPen)
+        if pct is None:
+            color = QColor(C["accent"]); text = "C"
+        elif pct < 60:
+            color = QColor(C["green"]);  text = f"{int(pct)}"
+        elif pct < 85:
+            color = QColor("#f59e0b");   text = f"{int(pct)}"
+        else:
+            color = QColor("#ef4444");   text = f"{int(pct)}"
+        p.setBrush(color); p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(1, 1, 20, 20)
         p.setPen(QColor(C["bg"]))
-        f = p.font(); f.setPointSize(10); f.setBold(True); p.setFont(f)
-        p.drawText(px.rect(), Qt.AlignmentFlag.AlignCenter, "C")
+        f = p.font()
+        f.setPointSize(8 if text != "C" else 10); f.setBold(True)
+        p.setFont(f)
+        p.drawText(px.rect(), Qt.AlignmentFlag.AlignCenter, text)
         p.end()
+        return QIcon(px)
 
-        self._tray = QSystemTrayIcon(QIcon(px), self)
+    def _init_tray(self):
+        self._tray = QSystemTrayIcon(self._make_tray_icon(None), self)
         self._tray.setToolTip("Claude Widget")
 
         menu = QMenu()
@@ -1210,6 +1343,7 @@ class ClaudeWidget(QWidget):
         self._stat["cw"].setText(f"{d['cw']:,}")
         self._stat["cr"].setText(f"{d['cr']:,}")
         self._stat["cost"].setText(f"${d['cost']:.4f}")
+        self._stat_burn.setText(self._compute_burn(d))
         self._dot.setProperty("_color", "green" if d["active"] > 0 else "dim")
         _restyle_lbl(self._dot, self._scale_factor())
         ts  = datetime.now().strftime("%H:%M:%S")
@@ -1217,12 +1351,62 @@ class ClaudeWidget(QWidget):
         self._footer.setText(f"{ts}  ·  {d['sessions']} session(s)  ·  {act}")
         if self._stack.currentIndex() == 2:
             self._apply_models(d.get("by_model", {}))
+        if self._stack.currentIndex() == 3:
+            self._apply_projects(d.get("by_project", {}))
+
+    @staticmethod
+    def _compute_burn(d: dict) -> str:
+        earliest = d.get("earliest_ts")
+        cost = d.get("cost", 0.0)
+        if not earliest or cost <= 0:
+            return "—"
+        now_utc   = datetime.now(timezone.utc)
+        elapsed_h = max(0.1, (now_utc - earliest).total_seconds() / 3600.0)
+        rate      = cost / elapsed_h
+        # Projection: extrapolate to end of local day (midnight).
+        now_local = datetime.now()
+        midnight  = now_local.replace(hour=23, minute=59, second=59)
+        remaining_h = max(0.0, (midnight - now_local).total_seconds() / 3600.0)
+        proj      = cost + rate * remaining_h
+        return f"${rate:.2f}/h · proj ${proj:.2f}"
 
     @pyqtSlot(object)
     def _on_usage(self, data):
         self._cache_usage = data
         if self._stack.currentIndex() == 0:
             self._apply_usage(data)
+        self._update_tray_from_usage(data)
+        self._check_quota_thresholds(data)
+
+    def _update_tray_from_usage(self, data):
+        if not hasattr(self, "_tray"):
+            return
+        pct = data.get("session_pct") if data else None
+        self._tray.setIcon(self._make_tray_icon(pct))
+        tip = "Claude Widget"
+        if data:
+            s = data.get("session_pct"); w = data.get("week_pct")
+            if s is not None: tip += f" · session {s}%"
+            if w is not None: tip += f" · week {w}%"
+        self._tray.setToolTip(tip)
+
+    def _check_quota_thresholds(self, data):
+        if not data or not hasattr(self, "_tray"):
+            return
+        for label, prev_attr, cur in [
+            ("Session", "_prev_session_pct", data.get("session_pct") or 0),
+            ("Week",    "_prev_week_pct",    data.get("week_pct")    or 0),
+        ]:
+            prev = getattr(self, prev_attr)
+            for thr in (80, 95):
+                if prev < thr <= cur:
+                    self._tray.showMessage(
+                        "Claude Widget",
+                        f"{label} usage at {cur}% — heads up.",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        8000,
+                    )
+            setattr(self, prev_attr, cur)
 
     @pyqtSlot(object)
     def _on_context(self, data):
